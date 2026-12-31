@@ -1,0 +1,69 @@
+name: Publicar versión web
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Tag publicado con padel-week-end-web.zip'
+        required: true
+        type: string
+        default: 'v1.3.0'
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+concurrency:
+  group: github-pages
+  cancel-in-progress: false
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Configurar Pages
+        uses: actions/configure-pages@v5
+      - name: Descargar web compilada de la publicación oficial
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,isPrerelease | jq -e '.isDraft == false and .isPrerelease == false'
+          mkdir -p "$RUNNER_TEMP/padel-web" "$RUNNER_TEMP/padel-site"
+          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --pattern 'padel-week-end-web.zip' --dir "$RUNNER_TEMP/padel-web"
+          python3 - <<'PY'
+          import os, pathlib, stat, zipfile, json
+          root = pathlib.Path(os.environ["RUNNER_TEMP"])
+          target = root/"padel-site"
+          with zipfile.ZipFile(root/"padel-web/padel-week-end-web.zip") as z:
+              infos=z.infolist()
+              assert len(infos) < 10000
+              assert sum(i.file_size for i in infos) < 500*1024*1024
+              for i in infos:
+                  p=pathlib.PurePosixPath(i.filename)
+                  assert not p.is_absolute() and '..' not in p.parts and '\\' not in i.filename
+                  assert not stat.S_ISLNK(i.external_attr >> 16)
+                  assert p.suffix.lower() not in {".map",".dart",".p12",".jks",".keystore",".pem"}
+                  assert p.name not in {"google-services.json","service-account.json"}
+              z.extractall(target)
+          for name in ["index.html","manifest.json","flutter_bootstrap.js","main.dart.js","padel-worker.js","offline.html","icons/Apple-Touch.png"]:
+              assert (target/name).is_file(), name
+          assert '<base href="/padel-week-end-descargas/">' in (target/"index.html").read_text()
+          manifest=json.loads((target/"manifest.json").read_text())
+          assert manifest["scope"] == manifest["start_url"] == "./"
+          assert manifest["display"] == "standalone"
+          for icon in manifest["icons"]:
+              assert (target/icon["src"]).is_file()
+          PY
+      - name: Subir archivos a Pages
+        uses: actions/upload-pages-artifact@v4
+        with:
+          path: ${{ runner.temp }}/padel-site
+      - name: Desplegar web
+        id: deployment
+        uses: actions/deploy-pages@v4
